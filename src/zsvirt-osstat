@@ -1,0 +1,637 @@
+#!/bin/bash
+
+source /etc/sysconfig/getosstat
+# getosstat pid file
+PIDFILE_DIR=/var/run/getosstat
+
+# file config other statistic
+EXTERNSTAT_DIR=/opt/osstat/externstat
+
+# file record last execute time
+LOG_DATE_FILE="${PIDFILE_DIR}/date_last_execute"
+
+# files of statistics
+MEMINFO_DATA=${STAT_DIR}/meminfo.txt
+PS_DATA=${STAT_DIR}/ps.txt
+INTERRUPTS_DATA=${STAT_DIR}/interrupts.txt
+TOP_DATA=${STAT_DIR}/top.txt
+IOSTAT_DATA=${STAT_DIR}/iostat.txt
+SAR_DATA=${STAT_DIR}/sar.txt
+MPSTAT_DATA=${STAT_DIR}/mpstat.txt
+PIDSTAT_DATA=${STAT_DIR}/pidstat.txt
+VMSTAT_DATA=${STAT_DIR}/vmstat.txt
+SLABINFO_DATA=${STAT_DIR}/slabinfo.txt
+FILE_NR_DATA=${STAT_DIR}/file-nr.txt
+BUDDYINFO_DATA=${STAT_DIR}/buddyinfo.txt
+ZONEINFO_DATA=${STAT_DIR}/zoneinfo.txt
+IPCS_DATA=${STAT_DIR}/ipcs.txt
+NETLINK_DATA=${STAT_DIR}/netlink.txt
+
+# make these statistics start not at the same time, considering
+# the performance
+VMSTAT_COUNT=0
+MEMINFO_COUNT=5
+SLABINFO_COUNT=10
+TOP_COUNT=12
+FILE_NR_COUNT=15
+BUDDYINFO_COUNT=20
+NETLINK_COUNT=23
+ZONEINFO_COUNT=25
+PS_COUNT=30
+INTERRUPTS_COUNT=38
+IPCS_COUNT=40
+MPSTAT_COUNT=55
+
+# statistic data files size limit: KB
+MAX_STAT_FILE_SIZE=2048
+
+# statistics file and backup retention check period: second
+CHECK_MAINTENANCE_PERIOD=600
+CHECK_MAINTENANCE_COUNT=108
+
+# pid files
+PIDFILE=$PIDFILE_DIR/getosstat.pid
+IOSTAT_PIDFILE=$PIDFILE_DIR/iostat.pid
+SAR_PIDFILE=$PIDFILE_DIR/sar.pid
+PIDSTAT_PIDFILE=$PIDFILE_DIR/pidstat.pid
+
+# the backup time last time
+declare -i last_backup_in_seconds=$(date +%s)
+
+# pids of parent process and child process
+PID=""
+
+declare -a work_items=(meminfo ps interrupts top mpstat vmstat \
+                     slabinfo file_nr buddyinfo zoneinfo ipcs netlink)
+declare -a work_periods=()
+declare -a work_enableds=()
+declare -a work_timestamps=()
+declare -a work_functions=()
+declare -a work_pass_secs=()
+declare -a work_offsets=()
+
+# ignore SIGHUP SIGINT SIGQUIT signals
+trap '' SIGHUP SIGINT SIGQUIT
+trap 'clean_up' SIGTERM
+
+# Portable pidfile helpers for EL8/RHEL (no SUSE checkproc/killproc in PATH).
+function stop_pidfile()
+{
+    local pidfile=$1
+    local pid=""
+
+    if [ ! -f "${pidfile}" ]; then
+        return 0
+    fi
+
+    pid=$(cat "${pidfile}" 2>/dev/null)
+    if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" >/dev/null 2>&1; then
+        kill -TERM "${pid}" >/dev/null 2>&1 || :
+        local -i waited=0
+        while kill -0 "${pid}" >/dev/null 2>&1 && [ ${waited} -lt 20 ]; do
+            sleep 0.1
+            (( waited++ ))
+        done
+        if kill -0 "${pid}" >/dev/null 2>&1; then
+            kill -KILL "${pid}" >/dev/null 2>&1 || :
+        fi
+    fi
+    rm -f "${pidfile}"
+}
+
+function is_pidfile_running()
+{
+    local pidfile=$1
+    local pid=""
+
+    if [ ! -f "${pidfile}" ]; then
+        return 1
+    fi
+
+    pid=$(cat "${pidfile}" 2>/dev/null)
+    if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+function clean_up()
+{
+    stop_pidfile $IOSTAT_PIDFILE
+    stop_pidfile $SAR_PIDFILE
+    stop_pidfile $PIDSTAT_PIDFILE
+
+    rm -f $PIDFILE $IOSTAT_PIDFILE $SAR_PIDFILE $PIDSTAT_PIDFILE
+
+    exit 0
+}
+
+function log()
+{
+    logger -it zsvirt-osstat -p $1 $2
+}
+
+function make_file()
+{
+    local file=$1
+    if [ -f "$file" ];then
+        return
+    fi
+    touch "$file"
+    chmod 600 "$file"
+}
+
+function load_config() {
+    local -i default_period_value=0
+    local -i default_offset_value=0
+    local -i index=-1
+
+    local uppercase_item
+    local -i current_timestamp=$(date +%s)
+    for item in "${work_items[@]}" ; do
+        local -i period_value
+        local -i offset_value
+        local -i item_enabled=0
+        local uppercase_item=${item^^} #to uppercase, eg, MEMINFO
+
+        (( index++ ))
+
+        local period_key="${uppercase_item}_PERIOD"
+        local period_from_cfg=$(eval "echo \$$period_key") #indirect reference
+        local period_value=$default_period_value
+        if [ -n "${period_from_cfg}" ] ; then
+            if [[ ${period_from_cfg} =~ ^-?[0-9]+$ ]] ; then
+                period_value=$period_from_cfg
+            else
+                log warning "${period_key} value invalid, please check /etc/sysconfig/getosstat"
+            fi
+        fi
+
+        local offset_key="${uppercase_item}_COUNT"
+        local offset_from_cfg=$(eval "echo \$$offset_key") #indirect reference
+        local offset_value=$default_offset_value
+        if [ -n "${offset_from_cfg}" ] ; then
+            if [[ ${offset_from_cfg} =~ ^-?[0-9]+$ ]] ; then
+                offset_value=$offset_from_cfg
+            fi
+        fi
+
+        local enable_key="${uppercase_item}"
+        local enable_from_cfg=$(eval "echo \$$enable_key") #indirect reference
+        local enable_from_cfg=${enable_from_cfg^^} # to uppercase
+        if [ "${enable_from_cfg}" != "OFF" ] ; then
+            if [ "${enable_from_cfg}" == "ON" ] ; then
+                item_enabled=1
+            else
+                log warning "${enable_key} value invalid, please check /etc/sysconfig/getosstat"
+            fi
+        fi
+
+		local work_function=${item}_stat
+		declare -F "${work_function}" >/dev/null 2>&1
+		if [ $? -ne 0 ] ; then
+		    log warning "${work_function} is not defined for '${item}'"
+		    work_function=""
+		fi
+
+        if [ ${period_value} -le 0 ] || [ -z "${work_function}" ] ; then
+            item_enabled=0
+        fi
+
+        work_periods[${index}]=${period_value}
+        work_offsets[${index}]=${offset_value}
+        work_enableds[${index}]=${item_enabled}
+        work_timestamps[${index}]=$((current_timestamp-offset_value))
+        work_functions[${index}]=${work_function}
+        work_pass_secs[${index}]=${offset_value}
+    done
+}
+
+function run_workers() {
+    local -i index=-1
+    for item in "${work_items[@]}" ; do
+        (( index++ ))
+        if [ ${work_enableds[${index}]} -eq 0 ] ; then
+            continue
+        fi
+
+        local -i period=${work_periods[${index}]}
+        local -i timestamp=${work_timestamps[${index}]}
+        local -i current_timestamp=$(date +%s)
+        local -i timestamp_diff=$((current_timestamp-timestamp))
+        local -i rate
+
+        local -i should_run=0
+        if [ $timestamp_diff -lt 0 ] ; then
+            timestamp_diff=$((work_pass_secs[index] + 1))
+            rate=$((timestamp_diff*100/period))
+            if [ $rate -ge 80 ] ; then
+                #if current time has been changed to a past time, and the passed
+                #time is over 80% of the period, force to run the worker
+                should_run=1
+            else
+                #otherwise, we have to adjust the last worked timestamp
+                work_timestamps[${index}]=$((current_timestamp-timestamp_diff))
+            fi
+        elif [ $timestamp_diff -ge $period ] ; then
+            should_run=1
+        fi
+
+        if [ $should_run -eq 1 ] ; then
+            work_timestamps[${index}]=${current_timestamp}
+            work_pass_secs[${index}]=0
+
+			local work_function=${work_functions[${index}]}
+			eval "${work_function}"
+        else
+            work_pass_secs[${index}]=$timestamp_diff
+        fi
+    done
+}
+
+function meminfo_stat()
+{
+    if [ ! -f $MEMINFO_DATA ]; then
+        touch $MEMINFO_DATA
+        chmod 600 $MEMINFO_DATA
+        echo `date +%Y%m%d%H%M%S; cat /proc/meminfo | cut -d ":" -f1` > $MEMINFO_DATA
+    fi
+
+    echo `date +%Y%m%d%H%M%S; cat /proc/meminfo | awk 'BEGIN {FS=" +"} {print $2}'` >> $MEMINFO_DATA
+}
+
+function ps_stat()
+{
+    make_file $PS_DATA
+    echo "[date:`date`]" >> $PS_DATA
+    echo "-------------------------------------------------------------" >> $PS_DATA
+    ps -eLwwo pid,ppid,tid,psr,pri,stat,wchan:30,uname,vsize,rss,start_time,args >> $PS_DATA
+}
+
+function mpstat_stat()
+{
+    make_file $MPSTAT_DATA
+    echo "[date:`date`]" >> $MPSTAT_DATA
+    mpstat -P ALL 5 1 | grep -v "^Average" >> $MPSTAT_DATA
+}
+
+
+function interrupts_stat()
+{
+    make_file $INTERRUPTS_DATA
+    echo "[ date: $(date) ]" >> $INTERRUPTS_DATA
+    cat /proc/interrupts >> $INTERRUPTS_DATA
+}
+
+function top_stat()
+{
+    make_file ${TOP_DATA}
+
+    echo "[ date: $(date) ]" >> ${TOP_DATA}
+    top_temp=`top -i -b -d 1 -n 2`
+    #abandon first top record
+    top_line=`echo "${top_temp}" | sed -n '/^top - /=' | tail -1`
+    if [ -n "${top_line}" ]; then
+         echo "${top_temp}" | sed -n "${top_line},\$p" >> ${TOP_DATA}
+    else
+         echo "${top_temp}" >> ${TOP_DATA}
+    fi
+}
+
+# collect iostat data again every 15 minutes
+function iostat_stat()
+{
+    local -i run_count
+    local -i run_seconds=$1
+
+    iostat_period=`echo $IOSTAT_PERIOD | sed 's/[0-9]//g'`
+    if [ -n "$iostat_period" ] || [ ${IOSTAT_PERIOD:0:1} -eq 0 ]; then
+        log warning "IOSTAT_PERIOD value invalid, please check /etc/sysconfig/getosstat"
+        IOSTAT="OFF"
+        return
+    fi
+
+    IOSTAT=`echo $IOSTAT | tr "[a-z]" "[A-Z]"`
+    if [ $IOSTAT = "OFF" ]; then
+        return
+    fi
+    if [ $IOSTAT != "ON" ]; then
+        log warning "IOSTAT value invalid, please check /etc/sysconfig/getosstat"
+        IOSTAT="OFF"
+        return
+    fi
+
+    (( run_count=run_seconds/IOSTAT_PERIOD+1 ))
+    stop_pidfile ${IOSTAT_PIDFILE}
+    make_file $IOSTAT_DATA
+    echo "[ date: $(date) ]" >> $IOSTAT_DATA
+    iostat -xkt -d $IOSTAT_PERIOD $run_count >> $IOSTAT_DATA &
+    IOSTATE_PID=$!
+    echo ${IOSTATE_PID} > ${IOSTAT_PIDFILE}
+}
+
+# collect sar data again every 15 minutes
+function sar_stat()
+{
+    local -i run_count
+    local -i run_seconds=$1
+
+    sar_period=`echo $SAR_PERIOD | sed 's/[0-9]//g'`
+    if [ -n "$sar_period" ] || [ ${SAR_PERIOD:0:1} -eq 0 ]; then
+        log warning "SAR_PERIOD value invalid, please check /etc/sysconfig/getosstat"
+        SAR="OFF"
+        return
+    fi
+
+    SAR=`echo $SAR | tr "[a-z]" "[A-Z]"`
+    if [ $SAR = "OFF" ]; then
+        return
+    fi
+    if [ $SAR != "ON" ]; then
+        log warning "SAR value invalid, please check /etc/sysconfig/getosstat"
+        SAR="OFF"
+        return
+    fi
+
+    (( run_count=run_seconds/SAR_PERIOD ))
+    stop_pidfile ${SAR_PIDFILE}
+    make_file ${SAR_DATA}
+    echo "[ date: $(date) ]" >> ${SAR_DATA}
+    sar -Bw -n ALL $SAR_PERIOD $run_count >> ${SAR_DATA} &
+    SAR_PID=$!
+    echo ${SAR_PID} > ${SAR_PIDFILE}
+}
+
+function pidstat_stat()
+{
+    local -i run_count
+    local -i run_seconds=$1
+
+    pidstat_period=`echo $PIDSTAT_PERIOD | sed 's/[0-9]//g'`
+    if [ -n "$pidstat_period" ] || [ ${PIDSTAT_PERIOD:0:1} -eq 0 ]; then
+        log warning "PIDSTAT_PERIOD value invalid, please check /etc/sysconfig/getosstat"
+        PIDSTAT="OFF"
+        return
+    fi
+
+    PIDSTAT=`echo $PIDSTAT | tr "[a-z]" "[A-Z]"`
+    if [ $PIDSTAT = "OFF" ]; then
+        return
+    fi
+    if [ $PIDSTAT != "ON" ]; then
+        log warning "PIDSTAT value invalid, please check /etc/sysconfig/getosstat"
+        PIDSTAT="OFF"
+        return
+    fi
+
+    (( run_count=run_seconds/PIDSTAT_PERIOD ))
+    stop_pidfile ${PIDSTAT_PIDFILE}
+    make_file ${PIDSTAT_DATA}
+    echo "[ date: $(date) ]" >> ${PIDSTAT_DATA}
+    pidstat -d $PIDSTAT_PERIOD $run_count >> ${PIDSTAT_DATA} &
+    PIDSTAT_PID=$!
+    echo ${PIDSTAT_PID} > ${PIDSTAT_PIDFILE}
+}
+
+function vmstat_stat()
+{
+    make_file $VMSTAT_DATA
+    echo "[ date: $(date) ]" >> $VMSTAT_DATA
+    vmstat 1 20 >> $VMSTAT_DATA &
+}
+
+function slabinfo_stat()
+{
+    if [ ! -f $SLABINFO_DATA ]; then
+        touch $SLABINFO_DATA
+        chmod 600 $SLABINFO_DATA
+        echo `date +%Y%m%d%H%M%S; cat /proc/slabinfo |sed "1d" |cut -d" " -f1` > $SLABINFO_DATA
+    fi
+    date +%Y%m%d%H%M%S >> $SLABINFO_DATA
+    echo "<num_slabs>" >> $SLABINFO_DATA
+    echo `cat /proc/slabinfo |sed "1,2d" | awk '{print $15}'` >> $SLABINFO_DATA
+}
+
+function file_nr_stat()
+{
+    make_file $FILE_NR_DATA
+    echo `date +%Y%m%d%H%M%S; cat /proc/sys/fs/file-nr | awk '{print $1}'` >> $FILE_NR_DATA
+}
+
+function buddyinfo_stat()
+{
+    make_file $BUDDYINFO_DATA
+    echo "[ date: $(date) ]" >> $BUDDYINFO_DATA
+    cat /proc/buddyinfo >> $BUDDYINFO_DATA
+}
+
+function zoneinfo_stat()
+{
+    make_file $ZONEINFO_DATA
+    echo "[ date: $(date) ]" >> $ZONEINFO_DATA
+    grep -A9 Node /proc/zoneinfo >> $ZONEINFO_DATA
+}
+
+function ipcs_stat()
+{
+    make_file $IPCS_DATA
+    echo "[ date: $(date) ]" >> $IPCS_DATA
+    ipcs >> $IPCS_DATA
+}
+
+function netlink_stat()
+{
+    make_file $NETLINK_DATA
+    echo "[ date: $(date) ]" >> $NETLINK_DATA
+    cat /proc/net/netlink >> $NETLINK_DATA
+}
+
+function check_env()
+{
+    if [ ! -d "${STAT_DIR}" ]; then
+        mkdir -p ${STAT_DIR}
+        chmod -R 700 ${STAT_DIR}
+    fi
+    if [ ! -d "${PIDFILE_DIR}" ]; then
+        mkdir -p ${PIDFILE_DIR}
+        chmod -R 700 ${PIDFILE_DIR}
+    fi
+
+    make_file ${LOG_DATE_FILE}
+    echo "$(date +%s)" > ${LOG_DATE_FILE}
+}
+
+function check_var()
+{
+    if [[ ! ${BACKUP_RETENTION_DAYS} =~ ^[1-9][0-9]*$ ]]; then
+        BACKUP_RETENTION_DAYS=7
+        log warning "BACKUP_RETENTION_DAYS value is invalid, set the default value to 7"
+    fi
+
+}
+
+function cleanup_expired_backups()
+{
+    local -i retention_minutes=$((BACKUP_RETENTION_DAYS * 24 * 60))
+
+    # zsvirt stores statistics on the root filesystem. Keep backups by age
+    # instead of enforcing a size limit intended for a separate log partition.
+    find "${STAT_DIR}" -mindepth 1 -maxdepth 1 -type d \
+        -name 'statistics*log' -mmin "+${retention_minutes}" \
+        -exec rm -rf -- {} +
+
+}
+
+function backup_file()
+{
+    last_backup_in_seconds=$(date +%s)
+
+    TIME_NOW=`date +%Y%m%d%H%M%S`
+
+    cd ${STAT_DIR}
+    BACKUP_DIR="statistics${TIME_NOW}log"
+    mkdir ${BACKUP_DIR}
+    chmod -R 700 ${BACKUP_DIR}
+    ionice -c 3 mv    *.txt ${BACKUP_DIR}
+
+    cd ${BACKUP_DIR}
+    ionice -c 3 bzip2 * >/dev/null 2>&1
+    ionice -c 3 tar zcf ${BACKUP_DIR}.tar.gz * >/dev/null 2>&1
+    chmod 400 ${BACKUP_DIR}.tar.gz >/dev/null 2>&1
+    ionice -c 3 rm -rf *.bz2
+    cd ${STAT_DIR}
+
+    cleanup_expired_backups
+
+    run_period_command 0
+}
+
+function check_minute()
+{
+    local -i current_seconds=$(date +%s)
+    local -i second_bound=$((current_seconds%900))
+    local -i second_diff=$((current_seconds-last_backup_in_seconds))
+    if [ $second_diff -lt 0 ] ; then
+        second_diff=$((-second_diff))
+    fi
+
+    if (( second_bound<=60 && second_diff>60 )) ; then
+            #last_backup_in_seconds is updated in backup_file function
+            backup_file
+    fi
+
+}
+
+# if the size of statistic data files exceeds ${MAX_STAT_FILE_SIZE}KB,
+# back them up
+function maintain_statistics()
+{
+    if [ ${CHECK_MAINTENANCE_COUNT} -lt ${CHECK_MAINTENANCE_PERIOD} ]; then
+        CHECK_MAINTENANCE_COUNT=`expr ${CHECK_MAINTENANCE_COUNT} + 1`
+        return
+    else
+        CHECK_MAINTENANCE_COUNT=1
+    fi
+
+    cleanup_expired_backups
+
+    ACTIVE_FILE_SIZE=`du -ks --exclude='statistics*log' $STAT_DIR | cut -f1`
+    if [ ! -z "${ACTIVE_FILE_SIZE}" ]; then
+        if [ ${ACTIVE_FILE_SIZE} -ge ${MAX_STAT_FILE_SIZE} ]; then
+            backup_file
+            log info "statistics files are larger than ${MAX_STAT_FILE_SIZE}KB."
+        fi
+    fi
+}
+
+function run_period_command()
+{
+    local reschedule="$1"
+    #jobs command is here only to make BASH cleanup dead jobs from
+    #the job list at necessary time.
+    #otherwise, it cleanups only when job list size increased to
+    #system's max process count(may be very large, such as 119175)
+    jobs > /dev/null 2>&1
+
+    local -i current_seconds=$(date +%s)
+    #time remains for next backup
+    local -i remain_seconds=$((900-current_seconds%900))
+
+    if [ $reschedule -eq 0 ] ; then
+        iostat_stat $remain_seconds
+        sar_stat $remain_seconds
+        pidstat_stat $remain_seconds
+    elif [ $remain_seconds -gt 90 ] ; then
+        if ! is_pidfile_running $IOSTAT_PIDFILE ; then
+            log warning "iostat_stat is restarted."
+            iostat_stat $remain_seconds
+        fi
+        if ! is_pidfile_running $SAR_PIDFILE ; then
+            log warning "sar_stat is restarted."
+            sar_stat $remain_seconds
+        fi
+        if ! is_pidfile_running $PIDSTAT_PIDFILE ; then
+            log warning "pidstat_stat is restarted."
+            pidstat_stat $remain_seconds
+        fi
+    fi
+}
+
+
+function exec_getexternstat()
+{
+        if [ ! -d ${EXTERNSTAT_DIR} ];then
+            # Optional hook directory; avoid logging every second.
+            return 1
+        fi
+
+        for file in ${EXTERNSTAT_DIR}/*
+        do
+
+            if [ ! -f ${file} ];then
+                continue
+            fi
+
+            sh ${file} $1 $2 $3
+            if [ $? -ne 0 ];then
+                log err "\"sh $file $1\" exec fail"
+            fi
+        done
+
+}
+
+function run_stat()
+{
+    local -i count=1
+    run_period_command 0
+    while :
+    do
+        check_env
+        check_minute
+        maintain_statistics
+
+        run_workers
+
+        exec_getexternstat $count $STAT_DIR getosstat
+        if (( (count%20)==0 )) ; then
+            run_period_command 1
+        fi
+
+        sleep 1
+        if [ $count -eq 86400 ];then
+            count=1
+        else
+            ((count++))
+        fi
+    done
+}
+
+umask 0037
+load_config
+check_env
+PID=$$
+echo ${PID} > ${PIDFILE}
+log info "zsvirt-osstat[${PID}] starting"
+check_var
+cleanup_expired_backups
+run_stat 2>/dev/null

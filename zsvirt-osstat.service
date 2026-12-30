@@ -1,0 +1,13 @@
+[Unit]
+Description=zsvirt-osstat host statistics collector
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/getosstat
+SyslogIdentifier=zsvirt-osstat
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

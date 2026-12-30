@@ -1,0 +1,62 @@
+# Path:        System/zsvirt-osstat
+## Description: Recording system status information
+## Type:        string
+## Default:     ""
+## ServiceRestart: zsvirt-osstat
+#
+# Options for zsvirt-osstat
+#
+# files saving statistic results
+STAT_DIR=/var/log/zsvirt-getosstat
+
+# backup files retention period: days
+BACKUP_RETENTION_DAYS=7
+
+MEMINFO="ON"
+MEMINFO_PERIOD=60
+
+PS="ON"
+PS_PERIOD=900
+
+INTERRUPTS="ON"
+INTERRUPTS_PERIOD=300
+
+TOP="ON"
+TOP_PERIOD=60
+
+IOSTAT="ON"
+IOSTAT_PERIOD=67
+
+SAR="ON"
+SAR_PERIOD=63
+
+PIDSTAT="ON"
+PIDSTAT_PERIOD=73
+
+MPSTAT="ON"
+MPSTAT_PERIOD=300
+
+VMSTAT="OFF"
+VMSTAT_PERIOD=60
+
+SLABINFO="OFF"
+SLABINFO_PERIOD=60
+
+FILE_NR="OFF"
+FILE_NR_PERIOD=60
+
+BUDDYINFO="OFF"
+BUDDYINFO_PERIOD=60
+
+ZONEINFO="OFF"
+ZONEINFO_PERIOD=60
+
+IPCS="OFF"
+IPCS_PERIOD=60
+
+NETLINK="OFF"
+NETLINK_PERIOD=300
+
+
+
+
